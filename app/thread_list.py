@@ -10,7 +10,11 @@ from typing import Iterable
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.manager_bridge import ChatThreadItem, _to_moscow_chat_label
+from app.manager_bridge import (
+    ChatThreadItem,
+    _parse_image_urls_json,
+    _to_moscow_chat_label,
+)
 from app.models import (
     ChatFolder,
     ChatMessage,
@@ -471,8 +475,13 @@ def build_chat_thread_items_for_ids(
         last_message_is_max_incoming = False
         if last_msg:
             preview = (last_msg.text or "").strip()
-            if not preview and last_msg.image_url:
-                preview = "[изображение]"
+            if not preview:
+                preview_images = _parse_image_urls_json(
+                    getattr(last_msg, "image_urls_json", None),
+                    fallback_image_url=getattr(last_msg, "image_url", None),
+                )
+                if preview_images:
+                    preview = "[изображение]"
             created_raw = getattr(last_msg, "created_at", None)
             if isinstance(created_raw, datetime):
                 last_message_created_at = created_raw

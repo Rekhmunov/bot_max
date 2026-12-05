@@ -103,6 +103,115 @@ def _deep_find_first(root: Any, keys: set[str]) -> Any:
     return None
 
 
+_IMAGE_ATTACHMENT_TYPES = {"image", "photo", "image_url", "sticker"}
+_IMAGE_FILE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".heic")
+
+
+def extract_image_urls_from_attachments(attachments: Any) -> list[str]:
+    """Collect direct image URLs from Max attachment objects."""
+    urls, _tokens, _unresolved = collect_image_attachment_meta(attachments)
+    return urls
+
+
+def collect_image_attachment_meta(attachments: Any) -> tuple[list[str], list[str], bool]:
+    """
+    Parse Max image-like attachments.
+
+    Returns:
+    - urls: direct download URLs when present
+    - unresolved_tokens: attachment tokens for image rows that had no URL
+    - has_unresolved_images: True when at least one image-like attachment lacked a URL
+
+    Max docs note that PhotoAttachmentPayload.url is time-limited and available for
+    web/Android clients; mobile webhooks may arrive with token/photo_id only.
+    """
+    image_urls: list[str] = []
+    unresolved_tokens: list[str] = []
+    has_unresolved_images = False
+    if not isinstance(attachments, list):
+        return image_urls, unresolved_tokens, has_unresolved_images
+
+    for item in attachments:
+        if not isinstance(item, dict):
+            continue
+        attachment_type = str(item.get("type") or "").strip().lower()
+        is_file_image = (
+            attachment_type == "file"
+            and str(item.get("filename") or item.get("name") or "").lower().endswith(_IMAGE_FILE_EXTS)
+        )
+        if attachment_type not in _IMAGE_ATTACHMENT_TYPES and not is_file_image:
+            continue
+        payload_item = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        image_candidates: list[str] = []
+        image_url = _pick_first(
+            payload_item.get("url"),
+            payload_item.get("photo_url"),
+            payload_item.get("original_url"),
+            payload_item.get("src"),
+            payload_item.get("link"),
+            item.get("url"),
+            item.get("photo_url"),
+        )
+        if image_url:
+            image_candidates.append(str(image_url))
+        photos_value = payload_item.get("photos")
+        if isinstance(photos_value, list):
+            for photo_item in photos_value:
+                if not isinstance(photo_item, dict):
+                    continue
+                photo_url = _pick_first(
+                    photo_item.get("url"),
+                    photo_item.get("src"),
+                    photo_item.get("link"),
+                )
+                if photo_url:
+                    image_candidates.append(str(photo_url))
+        if image_candidates:
+            for candidate in image_candidates:
+                normalized_candidate = str(candidate or "").strip()
+                if not normalized_candidate:
+                    continue
+                if normalized_candidate in image_urls:
+                    continue
+                image_urls.append(normalized_candidate)
+            continue
+
+        has_unresolved_images = True
+        token_value = _pick_first(
+            payload_item.get("token"),
+            item.get("token"),
+        )
+        if token_value is not None:
+            normalized_token = str(token_value).strip()
+            if normalized_token and normalized_token not in unresolved_tokens:
+                unresolved_tokens.append(normalized_token)
+    return image_urls, unresolved_tokens, has_unresolved_images
+
+
+def extract_image_urls_from_max_message(message: Any) -> list[str]:
+    """Extract image URLs from a Max Message object (webhook or GET /messages)."""
+    if not isinstance(message, dict):
+        return []
+    body = message.get("body") if isinstance(message.get("body"), dict) else {}
+    link = message.get("link") if isinstance(message.get("link"), dict) else {}
+    link_message = link.get("message") if isinstance(link.get("message"), dict) else {}
+    link_body = link_message.get("body") if isinstance(link_message.get("body"), dict) else {}
+    attachment_candidates = [
+        body.get("attachments") if isinstance(body.get("attachments"), list) else None,
+        message.get("attachments") if isinstance(message.get("attachments"), list) else None,
+        link_body.get("attachments") if isinstance(link_body.get("attachments"), list) else None,
+        link_message.get("attachments") if isinstance(link_message.get("attachments"), list) else None,
+    ]
+    collected: list[str] = []
+    for candidate in attachment_candidates:
+        if not isinstance(candidate, list) or not candidate:
+            continue
+        for url in extract_image_urls_from_attachments(candidate):
+            if url not in collected:
+                collected.append(url)
+    return collected
+
+
 class MaxWebhookEvent(BaseModel):
     chat_id: str = Field(..., description="ID чата, где пришло событие")
     sender_id: str = Field(..., description="ID отправителя сообщения")
@@ -120,6 +229,8 @@ class MaxWebhookEvent(BaseModel):
     start_payload: str | None = Field(default=None)
     read_message_mid: str | None = Field(default=None)
     image_urls: list[str] = Field(default_factory=list)
+    image_tokens: list[str] = Field(default_factory=list)
+    has_unresolved_images: bool = Field(default=False)
 
     def event_uid_value(self) -> str | None:
         if self.update_id:
@@ -227,51 +338,11 @@ class MaxWebhookEvent(BaseModel):
             if isinstance(candidate, list) and candidate:
                 attachments = candidate
                 break
-        image_urls: list[str] = []
+        image_urls, image_tokens, has_unresolved_images = collect_image_attachment_meta(attachments)
         contact_phone = None
         for item in attachments:
             if not isinstance(item, dict):
                 continue
-            attachment_type = str(item.get("type") or "").strip().lower()
-            _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff", ".heic")
-            _is_file_image = (
-                attachment_type == "file"
-                and str(item.get("filename") or item.get("name") or "").lower().endswith(_IMAGE_EXTS)
-            )
-            if attachment_type in {"image", "photo", "image_url", "sticker"} or _is_file_image:
-                payload_item = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-                image_candidates: list[str] = []
-                image_url = _pick_first(
-                    payload_item.get("url"),
-                    payload_item.get("photo_url"),
-                    payload_item.get("original_url"),
-                    payload_item.get("src"),
-                    payload_item.get("link"),
-                    item.get("url"),
-                    item.get("photo_url"),
-                )
-                if image_url:
-                    image_candidates.append(str(image_url))
-                photos_value = payload_item.get("photos")
-                if isinstance(photos_value, list):
-                    for photo_item in photos_value:
-                        if not isinstance(photo_item, dict):
-                            continue
-                        photo_url = _pick_first(
-                            photo_item.get("url"),
-                            photo_item.get("src"),
-                            photo_item.get("link"),
-                        )
-                        if photo_url:
-                            image_candidates.append(str(photo_url))
-                if image_candidates:
-                    for candidate in image_candidates:
-                        normalized_candidate = str(candidate or "").strip()
-                        if not normalized_candidate:
-                            continue
-                        if normalized_candidate in image_urls:
-                            continue
-                        image_urls.append(normalized_candidate)
             if item.get("type") != "contact":
                 continue
             payload_item = item.get("payload") if isinstance(item.get("payload"), dict) else {}
@@ -620,4 +691,6 @@ class MaxWebhookEvent(BaseModel):
             start_payload=str(start_payload) if start_payload is not None else None,
             read_message_mid=str(read_message_mid) if read_message_mid is not None else None,
             image_urls=image_urls,
+            image_tokens=image_tokens,
+            has_unresolved_images=bool(has_unresolved_images),
         )

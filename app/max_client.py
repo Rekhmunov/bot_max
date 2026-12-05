@@ -228,6 +228,75 @@ class MaxClient:
                 "details": str(exc),
             }
 
+    async def _get(self, endpoint: str) -> dict[str, Any]:
+        if not self.token:
+            return {"mock": True, "endpoint": endpoint}
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                response = await client.get(
+                    f"{self.base_url}{endpoint}",
+                    headers=self._headers(),
+                )
+                try:
+                    data: Any = response.json()
+                except ValueError:
+                    data = {"raw": response.text}
+                if response.is_error:
+                    return {
+                        "success": False,
+                        "status_code": response.status_code,
+                        "endpoint": endpoint,
+                        "response": data,
+                    }
+                if isinstance(data, dict):
+                    return data
+                return {"success": True, "data": data}
+        except httpx.HTTPError as exc:
+            return {
+                "success": False,
+                "endpoint": endpoint,
+                "error": "http_error",
+                "details": str(exc),
+            }
+
+    async def get_messages(
+        self,
+        *,
+        message_ids: list[str] | None = None,
+        chat_id: str | None = None,
+        count: int | None = None,
+    ) -> dict[str, Any]:
+        """GET /messages — fetch by message_ids and/or chat_id."""
+        params: list[str] = []
+        normalized_ids = [
+            str(item).strip()
+            for item in (message_ids or [])
+            if str(item or "").strip()
+        ]
+        if normalized_ids:
+            joined = ",".join(quote(item, safe="") for item in normalized_ids)
+            params.append(f"message_ids={joined}")
+        normalized_chat_id = str(chat_id or "").strip()
+        if normalized_chat_id:
+            params.append(f"chat_id={quote(normalized_chat_id, safe='')}")
+        if count is not None:
+            try:
+                count_value = int(count)
+            except (TypeError, ValueError):
+                count_value = 0
+            if count_value > 0:
+                params.append(f"count={count_value}")
+        if not params:
+            return {"success": False, "error": "message_ids_or_chat_id_required"}
+        return await self._get(f"/messages?{'&'.join(params)}")
+
+    async def get_message(self, *, message_id: str) -> dict[str, Any]:
+        """GET /messages/{messageId} — single message by mid."""
+        normalized = str(message_id or "").strip()
+        if not normalized:
+            return {"success": False, "error": "message_id_required"}
+        return await self._get(f"/messages/{quote(normalized, safe='')}")
+
     async def send_message(
         self,
         *,

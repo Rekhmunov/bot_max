@@ -8,7 +8,7 @@ import logging
 import httpx
 from datetime import UTC, date, datetime, timedelta
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 import asyncio
 from pathlib import Path
 from urllib.parse import quote_plus, urlsplit
@@ -60,7 +60,10 @@ from app.models import (
     WorkspaceBusinessHours,
     WorkspaceBusinessSlot,
 )
-from app.schemas import MaxWebhookEvent
+from app.schemas import (
+    MaxWebhookEvent,
+    extract_image_urls_from_max_message,
+)
 from app.services import get_or_create_settings
 from app.ops import (
     can_create_dialog,
@@ -1260,6 +1263,84 @@ async def _download_and_store_incoming_media(
     return None
 
 
+def _messages_from_max_get_payload(payload: Any) -> list[dict[str, Any]]:
+    """Normalize GET /messages and GET /messages/{id} responses into Message dicts."""
+    if not isinstance(payload, dict):
+        return []
+    if payload.get("success") is False:
+        return []
+    messages_value = payload.get("messages")
+    if isinstance(messages_value, list):
+        return [item for item in messages_value if isinstance(item, dict)]
+    message_value = payload.get("message")
+    if isinstance(message_value, dict):
+        return [message_value]
+    # Some gateways return the Message object at the top level.
+    if isinstance(payload.get("body"), dict) or isinstance(payload.get("sender"), dict):
+        return [payload]
+    nested = payload.get("data")
+    if isinstance(nested, dict):
+        return _messages_from_max_get_payload(nested)
+    if isinstance(nested, list):
+        return [item for item in nested if isinstance(item, dict)]
+    return []
+
+
+async def _resolve_missing_incoming_image_urls(
+    *,
+    event: MaxWebhookEvent,
+    client: MaxClient,
+) -> list[str]:
+    """
+    When webhook image attachments arrive without payload.url (token-only),
+    refetch the message by mid so Max can return a downloadable URL.
+    """
+    existing = [
+        str(url).strip()
+        for url in (getattr(event, "image_urls", None) or [])
+        if str(url).strip()
+    ]
+    if existing:
+        return existing
+    needs_resolve = bool(getattr(event, "has_unresolved_images", False)) or bool(
+        [
+            str(token).strip()
+            for token in (getattr(event, "image_tokens", None) or [])
+            if str(token).strip()
+        ]
+    )
+    message_mid = str(getattr(event, "message_mid", "") or "").strip()
+    if not needs_resolve or not message_mid:
+        return existing
+
+    fetched_payloads: list[Any] = []
+    list_result = await client.get_messages(message_ids=[message_mid])
+    fetched_payloads.append(list_result)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for payload in fetched_payloads:
+        for message in _messages_from_max_get_payload(payload):
+            for url in extract_image_urls_from_max_message(message):
+                normalized = str(url or "").strip()
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                resolved.append(normalized)
+        if resolved:
+            return resolved
+
+    # Fallback: single-message endpoint when list lookup returns nothing useful.
+    single_result = await client.get_message(message_id=message_mid)
+    for message in _messages_from_max_get_payload(single_result):
+        for url in extract_image_urls_from_max_message(message):
+            normalized = str(url or "").strip()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            resolved.append(normalized)
+    return resolved
+
+
 async def _materialize_incoming_image_urls(
     *,
     image_urls: list[str],
@@ -1697,7 +1778,7 @@ def _is_onboarding_template_echo_event(
         for url in (getattr(event, "image_urls", []) or [])
         if str(url).strip()
     ]
-    if incoming_images:
+    if incoming_images or bool(getattr(event, "has_unresolved_images", False)):
         return False
     incoming_text = _normalize_template_like_text(str(getattr(event, "text", "") or ""))
     if not incoming_text:
@@ -1755,7 +1836,7 @@ def _is_probable_duplicate_customer_event(
         for url in (getattr(event, "image_urls", []) or [])
         if str(url).strip()
     ]
-    if incoming_images:
+    if incoming_images or bool(getattr(event, "has_unresolved_images", False)):
         return False
 
     incoming_text = _normalize_template_like_text(str(getattr(event, "text", "") or ""))
@@ -4501,8 +4582,12 @@ async def handle_customer_event(
         )
     )
     db.commit()
+    resolved_image_urls = await _resolve_missing_incoming_image_urls(
+        event=event,
+        client=client,
+    )
     normalized_image_urls = await _materialize_incoming_image_urls(
-        image_urls=[str(url).strip() for url in (getattr(event, "image_urls", []) or []) if str(url).strip()],
+        image_urls=resolved_image_urls,
         client=client,
         workspace_id=int(workspace_id),
     )
@@ -5076,8 +5161,13 @@ def load_chat_threads(
         last_message_is_max_incoming = False
         if last_msg:
             preview = (last_msg.text or "").strip()
-            if not preview and last_msg.image_url:
-                preview = "[изображение]"
+            if not preview:
+                preview_images = _parse_image_urls_json(
+                    getattr(last_msg, "image_urls_json", None),
+                    fallback_image_url=getattr(last_msg, "image_url", None),
+                )
+                if preview_images:
+                    preview = "[изображение]"
             created_raw = getattr(last_msg, "created_at", None)
             if isinstance(created_raw, datetime):
                 last_message_created_at = created_raw
