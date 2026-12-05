@@ -299,6 +299,45 @@ class MaxClient:
         # Bound webhook latency: video metadata fetch must fail fast.
         return await self._get(f"/videos/{encoded}", timeout=6)
 
+    async def get_messages(
+        self,
+        *,
+        message_ids: list[str] | None = None,
+        chat_id: str | None = None,
+        count: int | None = None,
+    ) -> dict[str, Any]:
+        """GET /messages — fetch by message_ids and/or chat_id."""
+        params: list[str] = []
+        normalized_ids = [
+            str(item).strip()
+            for item in (message_ids or [])
+            if str(item or "").strip()
+        ]
+        if normalized_ids:
+            joined = ",".join(quote(item, safe="") for item in normalized_ids)
+            params.append(f"message_ids={joined}")
+        normalized_chat_id = str(chat_id or "").strip()
+        if normalized_chat_id:
+            params.append(f"chat_id={quote(normalized_chat_id, safe='')}")
+        if count is not None:
+            try:
+                count_value = int(count)
+            except (TypeError, ValueError):
+                count_value = 0
+            if count_value > 0:
+                params.append(f"count={count_value}")
+        if not params:
+            return {"success": False, "error": "message_ids_or_chat_id_required"}
+        # Bound webhook latency for photo URL recovery.
+        return await self._get(f"/messages?{'&'.join(params)}", timeout=6)
+
+    async def get_message(self, *, message_id: str) -> dict[str, Any]:
+        """GET /messages/{messageId} — single message by mid."""
+        normalized = str(message_id or "").strip()
+        if not normalized:
+            return {"success": False, "error": "message_id_required"}
+        return await self._get(f"/messages/{quote(normalized, safe='')}", timeout=6)
+
     async def send_message(
         self,
         *,

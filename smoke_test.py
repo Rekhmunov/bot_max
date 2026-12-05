@@ -2482,6 +2482,118 @@ def run() -> None:
         assert "/static/uploads/incoming-customer-video-token.mp4" in customer_video_token_page.text
         assert "<video" in customer_video_token_page.text
 
+        # Token-only image webhook (no payload.url) must refetch message by mid
+        # and still land as a visible local image for the manager.
+        token_only_chat_id = f"chat_{uuid4().hex[:8]}"
+        token_only_sender = f"buyer_{uuid4().hex[:6]}"
+        token_only_mid = f"mid.{uuid4().hex[:12]}"
+        token_only_token = f"img-token-{uuid4().hex[:8]}"
+        token_only_remote_url = "https://cdn.example.com/token-only-customer-photo.jpg"
+        token_only_local_url = "/static/uploads/incoming-token-only-photo.jpg"
+
+        async def _fake_get_messages(*, message_ids=None, chat_id=None, count=None):
+            assert message_ids == [token_only_mid]
+            return {
+                "messages": [
+                    {
+                        "sender": {"user_id": token_only_sender},
+                        "recipient": {"chat_id": token_only_chat_id, "chat_type": "dialog"},
+                        "body": {
+                            "mid": token_only_mid,
+                            "text": "",
+                            "attachments": [
+                                {
+                                    "type": "image",
+                                    "payload": {
+                                        "photo_id": 42,
+                                        "token": token_only_token,
+                                        "url": token_only_remote_url,
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
+        async def _fake_materialize_token_only(*, image_urls, client, workspace_id, force_video=False):
+            normalized = []
+            for raw in list(image_urls or []):
+                value = str(raw or "").strip()
+                if value == token_only_remote_url:
+                    normalized.append(token_only_local_url)
+                elif value:
+                    normalized.append(value)
+            return normalized
+
+        with patch(
+            "app.max_client.MaxClient.get_messages",
+            new=AsyncMock(side_effect=_fake_get_messages),
+        ), patch(
+            "app.manager_bridge._materialize_incoming_image_urls",
+            new=AsyncMock(side_effect=_fake_materialize_token_only),
+        ):
+            webhook_token_only_photo = client.post(
+                "/webhook/max/ws1key",
+                json={
+                    "update_type": "message_created",
+                    "chat_id": token_only_chat_id,
+                    "sender_id": token_only_sender,
+                    "message": {
+                        "sender": {"user_id": token_only_sender},
+                        "recipient": {"chat_id": token_only_chat_id, "chat_type": "dialog"},
+                        "body": {
+                            "mid": token_only_mid,
+                            "text": "",
+                            "attachments": [
+                                {
+                                    "type": "image",
+                                    "payload": {
+                                        "photo_id": 42,
+                                        "token": token_only_token,
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                },
+            )
+            assert webhook_token_only_photo.status_code == 200
+
+        with SessionLocal() as db:
+            token_only_conv = (
+                db.query(Conversation)
+                .filter(
+                    Conversation.workspace_id == 1,
+                    Conversation.chat_id == token_only_chat_id,
+                    Conversation.customer_account_id == token_only_sender,
+                )
+                .first()
+            )
+            assert token_only_conv is not None
+            token_only_msg = (
+                db.query(ChatMessage)
+                .filter(
+                    ChatMessage.workspace_id == 1,
+                    ChatMessage.conversation_id == int(token_only_conv.id),
+                    ChatMessage.direction == "customer",
+                )
+                .order_by(ChatMessage.id.desc())
+                .first()
+            )
+            assert token_only_msg is not None
+            token_only_urls = json.loads(str(getattr(token_only_msg, "image_urls_json", "[]") or "[]"))
+            assert token_only_urls == [token_only_local_url]
+            assert str(getattr(token_only_msg, "image_url", "") or "") == token_only_local_url
+
+        token_only_page = client.get(
+            f"/admin/chats?conversation_id={int(token_only_conv.id)}",
+            follow_redirects=True,
+        )
+        assert token_only_page.status_code == 200
+        assert token_only_local_url in token_only_page.text
+        assert "[изображение]" in token_only_page.text or token_only_local_url in token_only_page.text
+
         webhook_manager_tickets = client.post(
             "/webhook/max/ws1key",
             json={
