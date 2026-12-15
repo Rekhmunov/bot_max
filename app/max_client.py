@@ -17,7 +17,16 @@ from app.config import settings
 
 class MaxClient:
     def __init__(self, *, token: str | None = None) -> None:
-        self.base_url = settings.max_api_base_url.rstrip("/")
+        raw_base = str(settings.max_api_base_url or "").strip().rstrip("/")
+        # Max docs require platform-api2; silently remap the legacy host so
+        # old env values keep working after the API migration.
+        if raw_base in {"https://platform-api.max.ru", "http://platform-api.max.ru"}:
+            logging.getLogger(__name__).warning(
+                "[MAX_API] remapping legacy host %s -> https://platform-api2.max.ru",
+                raw_base,
+            )
+            raw_base = "https://platform-api2.max.ru"
+        self.base_url = raw_base or "https://platform-api2.max.ru"
         self.token = (token if token is not None else settings.max_bot_token)
 
     def _headers(self) -> dict[str, str]:
@@ -511,42 +520,20 @@ class MaxClient:
 
     @staticmethod
     def _build_image_attachment_payload(upload_result: Any, *, fallback_token: str = "") -> dict[str, Any] | None:
-        """Build attachment payload for image from diverse upload responses."""
+        """
+        Build Message attachment payload for an uploaded image.
+
+        Max docs (POST /messages media): after POST /uploads + binary upload,
+        send `attachments[].payload.token` — not the raw upload `photos` map.
+        `photos` / `url` remain last-resort shapes for odd gateway responses.
+        """
         if isinstance(upload_result, dict):
-            photos_value = upload_result.get("photos")
-            if isinstance(photos_value, dict) and photos_value:
-                normalized_photos_map: dict[str, dict[str, Any]] = {}
-                next_index = 0
-                for raw_key, raw_item in photos_value.items():
-                    if not isinstance(raw_item, dict):
-                        continue
-                    token_value = str(raw_item.get("token") or "").strip()
-                    if not token_value:
-                        continue
-                    key_value = str(raw_key or "").strip() or str(next_index)
-                    normalized_photos_map[key_value] = {"token": token_value}
-                    next_index += 1
-                if normalized_photos_map:
-                    return {"photos": normalized_photos_map}
-            if isinstance(photos_value, list) and photos_value:
-                normalized_photos: list[dict[str, Any]] = []
-                for item in photos_value:
-                    if not isinstance(item, dict):
-                        continue
-                    row: dict[str, Any] = {}
-                    token_value = str(item.get("token") or "").strip()
-                    if token_value:
-                        row["token"] = token_value
-                    url_value = str(item.get("url") or "").strip()
-                    if url_value:
-                        row["url"] = url_value
-                    photo_id_value = item.get("photo_id")
-                    if photo_id_value is not None and str(photo_id_value).strip():
-                        row["photo_id"] = photo_id_value
-                    if row:
-                        normalized_photos.append(row)
-                if normalized_photos:
-                    return {"photos": normalized_photos}
+            # Official path: extract token from upload result (incl. photos.*.token).
+            token_value = MaxClient._extract_token_from_payload(upload_result) or str(
+                fallback_token or ""
+            ).strip()
+            if token_value:
+                return {"token": token_value}
 
             for nested_key in ("payload", "result", "data", "attachment", "file"):
                 nested_value = upload_result.get(nested_key)
@@ -559,12 +546,31 @@ class MaxClient:
                 if nested_payload:
                     return nested_payload
 
-            token_value = MaxClient._extract_token_from_payload(upload_result) or str(fallback_token or "").strip()
-            if token_value:
-                return {"token": token_value}
+            # Last resort: keep a photos map only when no flat token was found.
+            photos_value = upload_result.get("photos")
+            if isinstance(photos_value, dict) and photos_value:
+                normalized_photos_map: dict[str, dict[str, Any]] = {}
+                next_index = 0
+                for raw_key, raw_item in photos_value.items():
+                    if not isinstance(raw_item, dict):
+                        continue
+                    nested_token = str(raw_item.get("token") or "").strip()
+                    if not nested_token:
+                        continue
+                    key_value = str(raw_key or "").strip() or str(next_index)
+                    normalized_photos_map[key_value] = {"token": nested_token}
+                    next_index += 1
+                if normalized_photos_map:
+                    # Prefer a single token when the map has exactly one entry.
+                    if len(normalized_photos_map) == 1:
+                        only_token = next(iter(normalized_photos_map.values())).get("token")
+                        if str(only_token or "").strip():
+                            return {"token": str(only_token).strip()}
+                    return {"photos": normalized_photos_map}
 
             url_value = str(upload_result.get("url") or upload_result.get("href") or "").strip()
-            if url_value:
+            # Never treat the temporary upload endpoint URL as an image URL.
+            if url_value and "upload" not in url_value.lower():
                 return {"url": url_value}
 
         if str(fallback_token or "").strip():
@@ -701,34 +707,31 @@ class MaxClient:
                 uploaded_tokens.append(token_value)
         if not attachments:
             return {"success": False, "error": "image_attachments_missing"}
-        # A/B/C compatibility for 2+ images across MAX deployments:
-        # A: token-list attachments (one image per attachment)
-        # B: grouped photos payload map
-        # C: handled by caller fallback to URL attachments on proto.payload errors
+        # Prefer payload.token (official Max media docs). Keep photos-map as a
+        # secondary candidate for multi-image gateways that still expect it.
+        # URL fallback is handled by the outbox caller on proto.payload errors.
         is_multi_image = len(images) >= 2
+        multi_send_candidates: list[tuple[str, list[dict[str, Any]]]] = []
+        token_list_attachments = [
+            {"type": "image", "payload": {"token": token_value}}
+            for token_value in uploaded_tokens
+            if str(token_value or "").strip()
+        ]
+        if token_list_attachments and len(token_list_attachments) == len(images):
+            multi_send_candidates.append(("token_list", token_list_attachments))
         if is_multi_image and len(uploaded_tokens) == len(images):
-            token_list_attachments = [
-                {"type": "image", "payload": {"token": token_value}}
-                for token_value in uploaded_tokens
-                if str(token_value or "").strip()
-            ]
             photos_payload: dict[str, dict[str, str]] = {}
             for index, token_value in enumerate(uploaded_tokens):
                 token_normalized = str(token_value or "").strip()
                 if token_normalized:
                     photos_payload[str(index)] = {"token": token_normalized}
-            grouped_photos_attachments = (
-                [{"type": "image", "payload": {"photos": photos_payload}}]
-                if photos_payload
-                else []
-            )
-            multi_send_candidates: list[tuple[str, list[dict[str, Any]]]] = []
-            if token_list_attachments:
-                multi_send_candidates.append(("token_list", token_list_attachments))
-            if grouped_photos_attachments:
-                multi_send_candidates.append(("photos_map", grouped_photos_attachments))
-        else:
-            multi_send_candidates = [("single_or_default", attachments)]
+            if photos_payload:
+                multi_send_candidates.append(
+                    ("photos_map", [{"type": "image", "payload": {"photos": photos_payload}}])
+                )
+        # Keep raw upload-shaped attachments only when tokens were missing.
+        if not multi_send_candidates:
+            multi_send_candidates = [("upload_shaped", attachments)]
 
         logger = logging.getLogger(__name__)
         wait_seconds = 0.6

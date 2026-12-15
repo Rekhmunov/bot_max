@@ -3614,6 +3614,57 @@ def run() -> None:
             assert idmessage_probe_msg is not None
             assert str(getattr(idmessage_probe_msg, "max_message_mid", "") or "").strip() == idmessage_probe_value
 
+        # Single-image upload response from Max docs uses photos.{id}.token;
+        # Message send must use payload.token (not the raw photos map).
+        from app.max_client import MaxClient as _MaxClientUnderTest
+
+        async def _run_single_image_token_shape_probe() -> None:
+            probe_client = _MaxClientUnderTest(token="token_probe")
+            probe_client._post = AsyncMock(  # type: ignore[method-assign]
+                return_value={"url": "https://iu.oneme.ru/uploadImage?r=probe"}
+            )
+            probe_client._post_file = AsyncMock(  # type: ignore[method-assign]
+                return_value={"photos": {"photoIds": {"token": "mediafile_token_probe"}}}
+            )
+            uploaded = await probe_client.upload_image_bytes(
+                file_name="probe.png",
+                content=b"\x89PNG\r\n\x1a\nprobe",
+            )
+            assert bool(uploaded.get("success")) is True
+            attachment = uploaded.get("attachment") if isinstance(uploaded, dict) else None
+            assert isinstance(attachment, dict)
+            payload = attachment.get("payload") if isinstance(attachment.get("payload"), dict) else {}
+            assert payload == {"token": "mediafile_token_probe"}
+            assert str(uploaded.get("token") or "") == "mediafile_token_probe"
+
+            sent_single: list[list[dict]] = []
+
+            async def _fake_send_message_single(*args, **kwargs):
+                attachments = kwargs.get("attachments")
+                assert isinstance(attachments, list) and len(attachments) == 1
+                sent_single.append(attachments)
+                entry = attachments[0]
+                assert str(entry.get("type") or "") == "image"
+                entry_payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+                assert entry_payload == {"token": "mediafile_token_probe"}
+                assert "photos" not in entry_payload
+                return {"success": True, "message": {"body": {"mid": f"mid_{uuid4().hex[:8]}"}}}
+
+            probe_client.send_message = AsyncMock(side_effect=_fake_send_message_single)  # type: ignore[method-assign]
+            # Avoid re-running real upload; reuse the already-built token attachment.
+            probe_client.upload_image_bytes = AsyncMock(return_value=uploaded)  # type: ignore[method-assign]
+            send_result = await probe_client.send_images(
+                chat_id="259782596",
+                images=[("probe.png", b"\x89PNG\r\n\x1a\nprobe")],
+                text="single photo",
+            )
+            assert bool(send_result.get("success", True) or send_result.get("message")) is True
+            assert sent_single and sent_single[0][0]["payload"] == {"token": "mediafile_token_probe"}
+
+        import asyncio as _asyncio
+
+        _asyncio.run(_run_single_image_token_shape_probe())
+
         # Multi-image compatibility cascade:
         # 1) token-list attachments for 2+ images
         # 2) photos-map fallback on proto.payload/errors.required

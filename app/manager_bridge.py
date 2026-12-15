@@ -2996,20 +2996,19 @@ async def _dispatch_outbox(
                 token = str(row_payload.get("token") or "").strip()
                 photos = row_payload.get("photos")
                 url = _to_external_media_url(row_payload.get("url"))
-                photo_id = row_payload.get("photo_id")
+                # PhotoAttachmentRequestPayload fields are mutually exclusive
+                # (token | url | photos). Prefer token, then url, then photos map.
                 image_payload: dict[str, object] = {}
                 if token:
                     image_payload["token"] = token
-                if isinstance(photos, list) and photos:
-                    image_payload["photos"] = photos
-                if url:
+                elif url:
                     image_payload["url"] = url
-                if photo_id is not None and str(photo_id).strip():
-                    image_payload["photo_id"] = photo_id
+                elif isinstance(photos, dict) and photos:
+                    image_payload["photos"] = photos
                 if not image_payload:
                     continue
                 # Max API expects media as type=image payload.
-                # Normalize legacy image_url payloads into image payload.
+                # Normalize legacy image_url / photo payloads into image payload.
                 if row_type in {"image", "image_url", "photo"}:
                     normalized.append({"type": "image", "payload": image_payload})
             if normalized:
